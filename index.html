@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="screen-orientation" content="landscape" />
+  <title>The Amazing Digital Circus - 3D Coop</title>
+  <link rel="stylesheet" href="styles.css" />
+
+  <!-- Import Map para Three.js -->
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://unpkg.com/three@0.170.0/build/three.module.js"
+      }
+    }
+  </script>
+</head>
+<body>
+  <!-- Contenedor del Canvas 3D -->
+  <div id="game-container"></div>
+
+  <!-- 1. PANTALLA DE INICIO Y SELECCIÓN DE PERSONAJE -->
+  <div id="setup-screen" class="overlay-screen active">
+    <div class="circus-card">
+      <h1 class="circus-title">THE AMAZING DIGITAL CIRCUS</h1>
+      <p class="subtitle">Ingresa tu nombre y elige tu avatar antes de entrar a la carpa</p>
+
+      <div class="name-box">
+        <input type="text" id="player-name-input" placeholder="Tu nombre o apodo..." maxlength="16" autocomplete="off" />
+      </div>
+
+      <div id="character-grid" class="character-grid">
+        <button class="char-btn" data-char="pomni">
+          <span class="char-color" style="background:#e63946;"></span>
+          <span class="char-name">Pomni</span>
+          <span class="char-status">Disponible</span>
+        </button>
+        <button class="char-btn" data-char="jax">
+          <span class="char-color" style="background:#9b5de5;"></span>
+          <span class="char-name">Jax</span>
+          <span class="char-status">Disponible</span>
+        </button>
+        <button class="char-btn" data-char="ragatha">
+          <span class="char-color" style="background:#f15bb5;"></span>
+          <span class="char-name">Ragatha</span>
+          <span class="char-status">Disponible</span>
+        </button>
+        <button class="char-btn" data-char="gangle">
+          <span class="char-color" style="background:#ff4d6d;"></span>
+          <span class="char-name">Gangle</span>
+          <span class="char-status">Disponible</span>
+        </button>
+        <button class="char-btn" data-char="kinger">
+          <span class="char-color" style="background:#ffd166;"></span>
+          <span class="char-name">Kinger</span>
+          <span class="char-status">Disponible</span>
+        </button>
+        <button class="char-btn" data-char="zooble">
+          <span class="char-color" style="background:#00bbf9;"></span>
+          <span class="char-name">Zooble</span>
+          <span class="char-status">Disponible</span>
+        </button>
+      </div>
+
+      <p id="setup-error" class="error-msg"></p>
+      <button id="enter-circus-btn" class="primary-btn" disabled>ENTRAR AL CIRCO</button>
+    </div>
+  </div>
+
+  <!-- 2. AVISO DE GIRO DE PANTALLA Y PANTALLA COMPLETA -->
+  <div id="orientation-overlay" class="overlay-screen">
+    <div class="circus-card small-card">
+      <div class="rotate-icon">📱↻</div>
+      <h2>Gira tu dispositivo</h2>
+      <p>Coloca tu celular en horizontal y toca el botón para entrar en pantalla completa.</p>
+      <button id="fullscreen-btn" class="primary-btn">ACTIVAR PANTALLA COMPLETA</button>
+    </div>
+  </div>
+
+  <!-- 3. HUD EN JUEGO (PRIMERA PERSONA) -->
+  <div id="hud" class="hidden">
+    <!-- Mira central -->
+    <div id="crosshair">+</div>
+
+    <!-- Overlay de mira de francotirador -->
+    <div id="sniper-scope" class="hidden">
+      <div class="scope-line-h"></div>
+      <div class="scope-line-v"></div>
+      <div class="scope-circle"></div>
+    </div>
+
+    <!-- Barra superior: Vidas, Equipo, Jugadores y Llamar a Caine -->
+    <div class="hud-top">
+      <div class="player-stats">
+        <span id="hud-char-badge">Pomni</span>
+        <span id="hud-lives">❤️❤️❤️</span>
+        <span id="hud-team-badge" class="hidden">Equipo: -</span>
+      </div>
+
+      <div id="caine-banner" class="hidden">
+        <span id="caine-message">¡Hola mis pequeñas superestrellas!</span>
+      </div>
+
+      <div class="top-actions">
+        <button id="call-caine-btn" class="caine-btn">🎩 Llamar a Caine</button>
+        <button id="fs-toggle-btn" class="icon-btn" title="Pantalla completa">⛶</button>
+      </div>
+    </div>
+
+    <!-- Modal de elección de equipos (Episodio 6) -->
+    <div id="team-select-modal" class="modal-box hidden">
+      <h3>🎩 ¡Aventura de Disparos por Equipos!</h3>
+      <p>Elige con quién quieres hacer equipo:</p>
+      <div class="team-buttons">
+        <button id="join-team-a" class="team-btn team-a">Equipo Rojo</button>
+        <button id="join-team-b" class="team-btn team-b">Equipo Azul</button>
+      </div>
+      <div id="teams-roster" class="teams-roster"></div>
+      <button id="start-mission-btn" class="primary-btn">¡EMPEZAR COMBATE!</button>
+    </div>
+
+    <!-- Banner de Loser Corner -->
+    <div id="loser-corner-hud" class="hidden">
+      <div class="loser-tag">LOSER CORNER</div>
+      <button id="sit-btn" class="action-pill">🪑 Sentarse / Levantarse</button>
+    </div>
+
+    <!-- Notificación rápida para recoger arma -->
+    <div id="pickup-prompt" class="hidden">
+      Toca <strong>INTERACTUAR</strong> para tomar <span id="nearby-weapon-name">Arma</span>
+    </div>
+
+    <!-- Controles táctiles inferiores -->
+    <div class="touch-controls">
+      <!-- Zona izquierda: Joystick virtual -->
+      <div id="joystick-zone">
+        <div id="joystick-base">
+          <div id="joystick-stick"></div>
+        </div>
+      </div>
+
+      <!-- Zona derecha: Deslizar para mirar + Botones de acción -->
+      <div id="look-zone"></div>
+
+      <div class="action-buttons">
+        <button id="scope-btn" class="ctrl-btn hidden">🔍 Mira</button>
+        <button id="drop-btn" class="ctrl-btn hidden">⬇️ Soltar</button>
+        <button id="interact-btn" class="ctrl-btn">✋ Tomar</button>
+        <button id="jump-btn" class="ctrl-btn">⬆️ Saltar</button>
+        <button id="shoot-btn" class="shoot-btn hidden">🔥</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="js/main.js"></script>
+</body>
+</html>
