@@ -1,130 +1,134 @@
+const PLAYER_ID_KEY = "tadc_local_player_id";
+const PLAYER_NAME_KEY = "tadc_local_player_name";
+
 const localPlayers = {};
 let localRoomState = {
-  phase: "lobby",
-  caineActive: false,
-  caineMessage: ""
+  missionPhase: "idle",
+  caineCall: null
 };
-let localShots = {};
+const localShots = {};
 
-const playersListeners = new Set();
-const stateListeners = new Set();
-const shotsListeners = new Set();
+const playerListeners = new Set();
+const roomStateListeners = new Set();
+const shotListeners = new Set();
 
 function notifyPlayers() {
-  const snapshot = JSON.parse(JSON.stringify(localPlayers));
-  for (const cb of playersListeners) cb(snapshot);
+  const snapshot = structuredClone(localPlayers);
+  for (const fn of playerListeners) {
+    fn(snapshot);
+  }
 }
 
-function notifyState() {
-  const snapshot = JSON.parse(JSON.stringify(localRoomState));
-  for (const cb of stateListeners) cb(snapshot);
+function notifyRoomState() {
+  const snapshot = structuredClone(localRoomState);
+  for (const fn of roomStateListeners) {
+    fn(snapshot);
+  }
 }
 
 function notifyShots() {
-  const snapshot = JSON.parse(JSON.stringify(localShots));
-  for (const cb of shotsListeners) cb(snapshot);
+  const snapshot = structuredClone(localShots);
+  for (const fn of shotListeners) {
+    fn(snapshot);
+  }
 }
 
 export function getOrCreatePlayerId() {
-  let id = localStorage.getItem("tadc_player_id");
+  let id = localStorage.getItem(PLAYER_ID_KEY);
   if (!id) {
-    id = "local_" + Math.random().toString(36).substring(2, 10);
-    localStorage.setItem("tadc_player_id", id);
+    id = "local_" + Math.random().toString(36).slice(2, 10);
+    localStorage.setItem(PLAYER_ID_KEY, id);
   }
   return id;
 }
 
 export function getSavedPlayerName() {
-  return localStorage.getItem("tadc_player_name") || "";
+  return localStorage.getItem(PLAYER_NAME_KEY) || "";
 }
 
 export function savePlayerName(name) {
-  localStorage.setItem("tadc_player_name", name.trim());
+  localStorage.setItem(PLAYER_NAME_KEY, name.trim());
+}
+
+export async function registerPlayerInRoom(playerId, { name, character }) {
+  const existing = localPlayers[playerId];
+  const record = {
+    id: playerId,
+    name: name.trim(),
+    character,
+    pos: existing?.pos || { x: 0, y: 0, z: 12 },
+    yaw: existing?.yaw ?? 0,
+    lives: typeof existing?.lives === "number" ? existing.lives : 3,
+    team: existing?.team || null,
+    weapon: existing?.weapon || null,
+    inLoserCorner: Boolean(existing?.inLoserCorner),
+    isSitting: Boolean(existing?.isSitting),
+    online: true,
+    updatedAt: Date.now()
+  };
+
+  localPlayers[playerId] = record;
+  notifyPlayers();
+  return structuredClone(record);
+}
+
+export function updatePlayerState(playerId, partialState) {
+  if (!playerId) return;
+  localPlayers[playerId] = {
+    ...(localPlayers[playerId] || { id: playerId }),
+    ...partialState,
+    online: true,
+    updatedAt: Date.now()
+  };
+  notifyPlayers();
+}
+
+export function selectPlayerTeam(playerId, teamKey) {
+  if (!playerId || !localPlayers[playerId]) return;
+  localPlayers[playerId].team = teamKey;
+  localPlayers[playerId].updatedAt = Date.now();
+  notifyPlayers();
+}
+
+export function sendShotEvent(shotPayload) {
+  const shotId = `shot_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  localShots[shotId] = {
+    ...shotPayload,
+    createdAt: Date.now()
+  };
+  notifyShots();
+}
+
+export function triggerCaineCall(callerName) {
+  localRoomState.caineCall = {
+    callerName,
+    message: `${callerName} ha llamado a ¡CAINE!`,
+    triggeredAt: Date.now()
+  };
+  localRoomState.missionPhase = "choosing_teams";
+  notifyRoomState();
+}
+
+export function startTeamMission() {
+  localRoomState.missionPhase = "combat";
+  localRoomState.startedAt = Date.now();
+  notifyRoomState();
 }
 
 export function listenToPlayers(callback) {
-  playersListeners.add(callback);
-  callback(JSON.parse(JSON.stringify(localPlayers)));
-  return () => playersListeners.delete(callback);
+  playerListeners.add(callback);
+  callback(structuredClone(localPlayers));
+  return () => playerListeners.delete(callback);
 }
 
 export function listenToRoomState(callback) {
-  stateListeners.add(callback);
-  callback(JSON.parse(JSON.stringify(localRoomState)));
-  return () => stateListeners.delete(callback);
+  roomStateListeners.add(callback);
+  callback(structuredClone(localRoomState));
+  return () => roomStateListeners.delete(callback);
 }
 
 export function listenToShots(callback) {
-  shotsListeners.add(callback);
-  callback(JSON.parse(JSON.stringify(localShots)));
-  return () => shotsListeners.delete(callback);
-}
-
-export async function getExistingPlayer(playerId) {
-  return localPlayers[playerId] ? JSON.parse(JSON.stringify(localPlayers[playerId])) : null;
-}
-
-export async function registerPlayerInRoom(playerId, data) {
-  const existing = localPlayers[playerId];
-
-  const payload = {
-    id: playerId,
-    name: data.name,
-    character: data.character,
-    online: true,
-    team: existing?.team ?? null,
-    lives: existing?.lives ?? 3,
-    weapon: existing?.weapon ?? null,
-    sitting: existing?.sitting ?? false,
-    inLoserCorner: existing?.inLoserCorner ?? false,
-    pos: existing?.pos ?? { x: 0, y: 1.7, z: 12 },
-    rot: existing?.rot ?? { yaw: 0, pitch: 0 },
-    updatedAt: Date.now()
-  };
-
-  localPlayers[playerId] = payload;
-  notifyPlayers();
-  return JSON.parse(JSON.stringify(payload));
-}
-
-export function syncPlayerTransform(playerId, pos, rot, sitting = false) {
-  if (!playerId || !localPlayers[playerId]) return;
-  localPlayers[playerId] = {
-    ...localPlayers[playerId],
-    pos,
-    rot,
-    sitting,
-    online: true,
-    updatedAt: Date.now()
-  };
-}
-
-export function updatePlayerField(playerId, fields) {
-  if (!playerId || !localPlayers[playerId]) return Promise.resolve();
-  localPlayers[playerId] = {
-    ...localPlayers[playerId],
-    ...fields,
-    updatedAt: Date.now()
-  };
-  notifyPlayers();
-  return Promise.resolve();
-}
-
-export function updateRoomState(fields) {
-  localRoomState = {
-    ...localRoomState,
-    ...fields,
-    updatedAt: Date.now()
-  };
-  notifyState();
-  return Promise.resolve();
-}
-
-export function sendShotEvent(shotId, shotData) {
-  localShots[shotId] = {
-    ...shotData,
-    timestamp: Date.now()
-  };
-  notifyShots();
-  return Promise.resolve();
+  shotListeners.add(callback);
+  callback(structuredClone(localShots));
+  return () => shotListeners.delete(callback);
 }

@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import { Fallback2DRenderer } from "./fallback-2d.js";
 
 export class SceneManager {
   constructor(containerId = "game-container") {
@@ -17,7 +18,9 @@ export class SceneManager {
     this.camera.rotation.order = "YXZ";
 
     this.renderer = null;
+    this.fallback2D = null;
     this.webglAvailable = false;
+    this.render2DFallback = null;
 
     try {
       this.renderer = new THREE.WebGLRenderer({
@@ -38,11 +41,8 @@ export class SceneManager {
     } catch (err) {
       this.renderer = null;
       this.webglAvailable = false;
-      if (this.container) {
-        this.container.innerHTML =
-          '<div style="padding:24px;color:#fff;text-align:center;font-family:sans-serif;">No se pudo iniciar WebGL en este navegador/dispositivo. Activa la aceleración por hardware o revisa los gráficos del sistema.</div>';
-      }
-      console.error("WebGL no disponible:", err);
+      this.fallback2D = new Fallback2DRenderer(containerId);
+      console.warn("WebGL no disponible, usando respaldo 2D:", err);
     }
 
     this.baseFov = 75;
@@ -101,6 +101,8 @@ export class SceneManager {
 
       if (this.webglAvailable && this.renderer) {
         this.renderer.render(this.scene, this.camera);
+      } else if (this.fallback2D && typeof this.render2DFallback === "function") {
+        this.render2DFallback();
       }
     };
     animate();

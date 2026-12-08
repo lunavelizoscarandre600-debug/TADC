@@ -1,10 +1,12 @@
 import * as THREE from "three";
-import { WEAPON_CATALOG, createWeaponModel } from "./weapons.js";
+import { WEAPON_CATALOG, createWeaponMesh } from "./weapons.js";
+import { CHARACTER_CONFIGS } from "./avatars.js";
 import {
-  syncPlayerTransform,
-  updatePlayerField,
-  updateRoomState,
-  sendShotEvent
+  updatePlayerState,
+  sendShotEvent,
+  triggerCaineCall,
+  selectPlayerTeam,
+  startTeamMission
 } from "./network.js";
 
 export class GameLogic {
@@ -23,7 +25,6 @@ export class GameLogic {
     this.playerId = playerId;
     this.playerName = playerName;
     this.character = character;
-
     this.sceneManager = sceneManager;
     this.circusMap = circusMap;
     this.avatarManager = avatarManager;
@@ -32,510 +33,470 @@ export class GameLogic {
     this.controls = controls;
     this.ui = ui;
 
-    // Estado local del jugador
-    this.pos = new THREE.Vector3(0, 1.7, 12);
-    this.velocityY = 0;
-    this.isGrounded = true;
+    // Aparecer en la pista mirando directo hacia el escenario (en z = -18.5)
+    this.pos = { x: 0, y: 0, z: -3.5 };
+    this.velY = 0;
     this.yaw = 0;
     this.pitch = 0;
+    this.isGrounded = true;
 
     this.lives = 3;
+    this.maxLives = 3;
     this.team = null;
-    this.equippedWeapon = null;
-    this.isScoped = false;
+    this.missionActive = false;
     this.inLoserCorner = false;
-    this.sitting = false;
+    this.isSitting = false;
 
-    this.roomPhase = "lobby"; // "lobby" | "team_select" | "combat"
-    this.playersCache = {};
-    this.processedShots = new Set();
-    this.lastNetSync = 0;
+    this.equippedWeapon = null;
+    this.fireCooldownTimer = 0;
+    this.isScoped = false;
+    this.caineTimer = 0;
 
-    this.raycaster = new THREE.Raycaster();
-    this._bindControlEvents();
+    this.latestPlayers = {};
+    this.seenShotIds = new Set();
+    this.networkSyncAccumulator = 0;
+
+    const charCfg = CHARACTER_CONFIGS[this.character] || CHARACTER_CONFIGS.pomni;
+    this.ui.setCharacterBadge(this.playerName, charCfg.label);
+    this.ui.updateLives(this.lives);
+    this.ui.updateTeamBadge(null);
+
+    this._bindControlCallbacks();
   }
 
-  initFromSavedState(savedData) {
-    if (savedData?.pos) {
-      this.pos.set(savedData.pos.x, savedData.pos.y, savedData.pos.z);
-    }
-    if (savedData?.rot) {
-      this.yaw = savedData.rot.yaw || 0;
-      this.pitch = savedData.rot.pitch || 0;
-    }
-    this.lives = savedData?.lives ?? 3;
-    this.team = savedData?.team ?? null;
-    this.inLoserCorner = Boolean(savedData?.inLoserCorner);
-    this.sitting = Boolean(savedData?.sitting);
+  _bindControlCallbacks() {
+    this.controls.onInteract = () => this.handleInteract();
+    this.controls.onDrop = () => this.dropWeapon();
+    this.controls.onToggleScope = () => this.toggleScope();
+    this.controls.onShoot = () => this.tryShoot();
+  }
 
-    if (savedData?.weapon) {
-      this._setEquippedWeapon(savedData.weapon, false);
+  initFromSavedState(saved) {
+    if (!saved) return;
+    if (saved.pos) {
+      this.pos = {
+        x: saved.pos.x ?? 0,
+        y: saved.pos.y ?? 0,
+        z: saved.pos.z ?? -3.5
+      };
+    }
+    this.yaw = saved.yaw ?? 0;
+    this.lives = typeof saved.lives === "number" ? saved.lives : 3;
+    this.team = saved.team || null;
+    this.inLoserCorner = Boolean(saved.inLoserCorner);
+    this.isSitting = Boolean(saved.isSitting);
+
+    if (saved.weapon && WEAPON_CATALOG[saved.weapon]) {
+      this.equipWeapon(saved.weapon);
     }
 
-    this.firstPersonView.setCharacter(this.character);
-    this.ui.updateHudStats({
-      character: this.character,
-      lives: this.lives,
-      team: this.team,
-      inLoserCorner: this.inLoserCorner,
-      weapon: this.equippedWeapon
+    this.ui.updateLives(this.lives);
+    this.ui.updateTeamBadge(this.team);
+    this.ui.setLoserCornerMode(this.inLoserCorner, this.isSitting);
+  }
+
+  equipWeapon(weaponKey) {
+    if (!WEAPON_CATALOG[weaponKey]) return;
+    this.equippedWeapon = weaponKey;
+    const mesh = createWeaponMesh(weaponKey);
+    this.firstPersonView.setWeaponModel(mesh);
+
+    const hasScope = Boolean(WEAPON_CATALOG[weaponKey].hasScope);
+    if (!hasScope && this.isScoped) {
+      this.setScoped(false);
+    }
+
+    this.ui.setWeaponHud({
+      equippedWeapon: weaponKey,
+      hasScope,
+      isScoped: this.isScoped
     });
   }
 
-  _bindControlEvents() {
-    this.controls.on("onJump", () => {
-      if (this.sitting) {
-        this.toggleSit();
-        return;
-      }
-      if (this.isGrounded) {
-        this.velocityY = 6.2;
-        this.isGrounded = false;
-      }
-    });
-
-    this.controls.on("onInteract", () => {
-      this.tryPickupWeapon();
-    });
-
-    this.controls.on("onDrop", () => {
-      this.dropCurrentWeapon();
-    });
-
-    this.controls.on("onToggleScope", () => {
-      this.toggleScope();
-    });
-
-    this.controls.on("onShootStart", () => {
-      this.tryShoot();
-    });
-  }
-
-  _setEquippedWeapon(weaponId, syncNet = true) {
-    this.equippedWeapon = weaponId;
-    if (weaponId) {
-      const model = createWeaponModel(weaponId);
-      this.firstPersonView.equipWeaponMesh(model);
-    } else {
-      this.firstPersonView.equipWeaponMesh(null);
-      if (this.isScoped) this.toggleScope(false);
-    }
-
-    this.ui.updateWeaponButtons(this.equippedWeapon, this.isScoped);
-    if (syncNet) {
-      updatePlayerField(this.playerId, { weapon: this.equippedWeapon });
-    }
-  }
-
-  tryPickupWeapon() {
-    if (this.inLoserCorner) return;
-    if (this.equippedWeapon) {
-      this.ui.showBanner("Ya tienes un arma. Suéltala primero para tomar otra.", 2200);
-      return;
-    }
-
-    const nearest = this.weaponSystem.findNearestPickup(this.pos, 2.8);
-    if (!nearest) return;
-
-    this.weaponSystem.removePickup(nearest.id);
-    this._setEquippedWeapon(nearest.type, true);
-  }
-
-  dropCurrentWeapon() {
+  dropWeapon() {
     if (!this.equippedWeapon) return;
-    const dropType = this.equippedWeapon;
-    this._setEquippedWeapon(null, true);
+    const droppedKey = this.equippedWeapon;
+    this.equippedWeapon = null;
+    this.firstPersonView.setWeaponModel(null);
+    this.setScoped(false);
 
-    const dropId = "drop_" + Date.now() + "_" + Math.floor(Math.random() * 999);
-    const forward = new THREE.Vector3(-Math.sin(this.yaw), 0, -Math.cos(this.yaw));
-    const dropPos = {
-      x: this.pos.x + forward.x * 1.1,
-      y: 0.45,
-      z: this.pos.z + forward.z * 1.1
-    };
-    this.weaponSystem.spawnPickup(dropId, dropType, dropPos);
+    const dropX = this.pos.x - Math.sin(this.yaw) * 1.3;
+    const dropZ = this.pos.z - Math.cos(this.yaw) * 1.3;
+    this.weaponSystem.spawnPickup(droppedKey, dropX, dropZ);
+
+    this.ui.setWeaponHud({
+      equippedWeapon: null,
+      hasScope: false,
+      isScoped: false
+    });
+    this._pushStateNow();
   }
 
-  toggleScope(forceState = null) {
-    if (!this.equippedWeapon || !WEAPON_CATALOG[this.equippedWeapon]?.hasScope) {
-      this.isScoped = false;
-    } else {
-      this.isScoped = forceState !== null ? forceState : !this.isScoped;
-    }
-
+  setScoped(val) {
+    const canScope = this.equippedWeapon && WEAPON_CATALOG[this.equippedWeapon]?.hasScope;
+    this.isScoped = Boolean(val && canScope);
     this.sceneManager.setScoped(this.isScoped);
-    this.firstPersonView.setScopedView(this.isScoped);
-    this.ui.setSniperOverlay(this.isScoped);
+    this.ui.setScopeActive(this.isScoped);
   }
 
-  tryShoot() {
-    if (this.inLoserCorner || this.sitting) return;
-    if (!this.equippedWeapon) return;
-    if (!this.weaponSystem.canShoot(this.equippedWeapon)) return;
-
-    const cfg = WEAPON_CATALOG[this.equippedWeapon];
-    this.weaponSystem.markShot();
-    this.firstPersonView.triggerRecoil();
-
-    const origin = this.sceneManager.camera.position.clone();
-    const dir = new THREE.Vector3(0, 0, -1).applyQuaternion(this.sceneManager.camera.quaternion).normalize();
-    const endPoint = origin.clone().addScaledVector(dir, cfg.range);
-
-    // Verificar impacto contra avatares remotos
-    let hitPlayerId = null;
-    let closestDist = cfg.range;
-
-    for (const [remoteId, entry] of this.avatarManager.remoteAvatars.entries()) {
-      const remoteData = this.playersCache[remoteId];
-      if (!remoteData || remoteData.inLoserCorner) continue;
-
-      // Fuego amigo desactivado si ambos tienen equipo y es el mismo
-      if (this.team && remoteData.team && this.team === remoteData.team) continue;
-
-      const targetCenter = entry.rig.root.position.clone().add(new THREE.Vector3(0, 1.05, 0));
-      const toTarget = targetCenter.clone().sub(origin);
-      const proj = toTarget.dot(dir);
-
-      if (proj > 0 && proj < closestDist) {
-        const perpDistSq = toTarget.lengthSq() - proj * proj;
-        if (perpDistSq <= 0.42) {
-          closestDist = proj;
-          hitPlayerId = remoteId;
-          endPoint.copy(targetCenter);
-        }
-      }
-    }
-
-    this.weaponSystem.spawnTracer(
-      origin.clone().add(new THREE.Vector3(0, -0.15, 0)),
-      endPoint,
-      cfg.color
-    );
-
-    const shotId = `${this.playerId}_${Date.now()}`;
-    sendShotEvent(shotId, {
-      shooterId: this.playerId,
-      targetId: hitPlayerId,
-      weapon: this.equippedWeapon,
-      start: { x: origin.x, y: origin.y - 0.15, z: origin.z },
-      end: { x: endPoint.x, y: endPoint.y, z: endPoint.z }
-    });
+  toggleScope() {
+    this.setScoped(!this.isScoped);
   }
 
-  onIncomingShots(shotsObj) {
-    for (const [shotId, shot] of Object.entries(shotsObj || {})) {
-      if (this.processedShots.has(shotId)) continue;
-      this.processedShots.add(shotId);
+  handleInteract() {
+    if (this.inLoserCorner) return;
+    const nearby = this.weaponSystem.findNearestPickup(this.pos, 2.5);
+    if (!nearby) return;
 
-      if (!shot || Date.now() - (shot.timestamp || 0) > 4000) continue;
-
-      if (shot.shooterId !== this.playerId && shot.start && shot.end) {
-        const cfg = WEAPON_CATALOG[shot.weapon] || WEAPON_CATALOG.pistol;
-        this.weaponSystem.spawnTracer(
-          new THREE.Vector3(shot.start.x, shot.start.y, shot.start.z),
-          new THREE.Vector3(shot.end.x, shot.end.y, shot.end.z),
-          cfg.color
-        );
-      }
-
-      if (shot.targetId === this.playerId && !this.inLoserCorner) {
-        this._takeDamage();
-      }
-    }
-  }
-
-  _takeDamage() {
-    this.lives = Math.max(0, this.lives - 1);
-    this.ui.showBanner(`¡Te dieron! Te quedan ${this.lives} vidas.`, 2000);
-
-    if (this.lives <= 0) {
-      this.sendToLoserCorner();
-    } else {
-      updatePlayerField(this.playerId, { lives: this.lives });
-    }
-
-    this.ui.updateHudStats({
-      character: this.character,
-      lives: this.lives,
-      team: this.team,
-      inLoserCorner: this.inLoserCorner,
-      weapon: this.equippedWeapon
-    });
-  }
-
-  sendToLoserCorner() {
     if (this.equippedWeapon) {
-      this.dropCurrentWeapon();
+      const oldKey = this.equippedWeapon;
+      this.weaponSystem.spawnPickup(oldKey, this.pos.x, this.pos.z);
     }
-    this.inLoserCorner = true;
-    this.sitting = false;
-    const spawn = this.circusMap.getLoserCornerSpawn();
-    this.pos.set(spawn.x, spawn.y, spawn.z);
 
-    updatePlayerField(this.playerId, {
-      lives: 0,
-      inLoserCorner: true,
-      sitting: false,
-      pos: { x: this.pos.x, y: this.pos.y, z: this.pos.z }
-    });
-
-    this.ui.showBanner("¡Perdiste tus 3 vidas! Bienvenido al Loser Corner.", 3500);
-    this.ui.updateHudStats({
-      character: this.character,
-      lives: 0,
-      team: this.team,
-      inLoserCorner: true,
-      weapon: null
-    });
+    const collectedKey = this.weaponSystem.collectPickup(nearby.id);
+    if (collectedKey) {
+      this.equipWeapon(collectedKey);
+      this._pushStateNow();
+    }
   }
 
   toggleSit() {
     if (!this.inLoserCorner) return;
+    this.isSitting = !this.isSitting;
+    if (this.isSitting) {
+      const seat = this.circusMap.loserCornerSeatPos;
+      this.pos.x = seat.x;
+      this.pos.z = seat.z;
+      this.yaw = 0;
+    }
+    this.ui.setLoserCornerMode(this.inLoserCorner, this.isSitting);
+    this._pushStateNow();
+  }
 
-    if (this.sitting) {
-      this.sitting = false;
-      this.pos.y = 1.7;
-      this.pos.z += 0.9;
-    } else {
-      // Buscar asiento cercano en el Loser Corner
-      let nearestSeat = null;
-      let minDist = 3.2;
-      for (const s of this.circusMap.seatSpots) {
-        const d = Math.hypot(s.x - this.pos.x, s.z - this.pos.z);
-        if (d < minDist) {
-          minDist = d;
-          nearestSeat = s;
-        }
+  tryShoot() {
+    if (this.inLoserCorner || this.isSitting) return;
+    if (!this.equippedWeapon || this.fireCooldownTimer > 0) return;
+
+    const cfg = WEAPON_CATALOG[this.equippedWeapon];
+    this.fireCooldownTimer = cfg.cooldown;
+    this.firstPersonView.triggerRecoil(this.equippedWeapon === "sniper" ? 0.16 : 0.08);
+
+    const origin = {
+      x: this.sceneManager.camera.position.x,
+      y: this.sceneManager.camera.position.y - 0.08,
+      z: this.sceneManager.camera.position.z
+    };
+
+    const forward = new THREE.Vector3(0, 0, -1).applyEuler(
+      new THREE.Euler(this.pitch, this.yaw, 0, "YXZ")
+    );
+
+    for (let i = 0; i < cfg.pellets; i++) {
+      const dir = forward.clone();
+      dir.x += (Math.random() - 0.5) * cfg.spread;
+      dir.y += (Math.random() - 0.5) * cfg.spread;
+      dir.z += (Math.random() - 0.5) * cfg.spread;
+      dir.normalize();
+
+      const endPoint = {
+        x: origin.x + dir.x * cfg.range,
+        y: Math.max(0.1, origin.y + dir.y * cfg.range),
+        z: origin.z + dir.z * cfg.range
+      };
+
+      this.weaponSystem.spawnTracer(origin, endPoint, cfg.color);
+
+      const hitPlayerId = this._checkHitRemotePlayer(origin, dir, cfg.range);
+      sendShotEvent({
+        shooterId: this.playerId,
+        shooterName: this.playerName,
+        team: this.team,
+        weapon: this.equippedWeapon,
+        damage: cfg.damage,
+        targetId: hitPlayerId,
+        origin,
+        endPoint
+      });
+    }
+  }
+
+  _checkHitRemotePlayer(origin, dir, maxRange) {
+    let closestId = null;
+    let closestDist = maxRange;
+
+    for (const [id, p] of Object.entries(this.latestPlayers || {})) {
+      if (id === this.playerId || !p || p.online === false) continue;
+      if (p.inLoserCorner) continue;
+      if (this.missionActive && this.team && p.team && this.team === p.team) {
+        continue;
       }
 
-      if (nearestSeat) {
-        this.pos.set(nearestSeat.x, nearestSeat.y, nearestSeat.z);
-        this.yaw = nearestSeat.yaw;
-        this.sitting = true;
-      } else {
-        this.ui.showBanner("Acércate a la banca roja para sentarte.", 2000);
+      const px = p.pos?.x ?? 0;
+      const py = (p.pos?.y ?? 0) + 1.1;
+      const pz = p.pos?.z ?? 0;
+
+      const toTargetX = px - origin.x;
+      const toTargetY = py - origin.y;
+      const toTargetZ = pz - origin.z;
+
+      const proj = toTargetX * dir.x + toTargetY * dir.y + toTargetZ * dir.z;
+      if (proj < 0 || proj > closestDist) continue;
+
+      const closestX = origin.x + dir.x * proj;
+      const closestY = origin.y + dir.y * proj;
+      const closestZ = origin.z + dir.z * proj;
+
+      const distSq =
+        (px - closestX) ** 2 + (py - closestY) ** 2 + (pz - closestZ) ** 2;
+
+      if (distSq <= 0.75 * 0.75) {
+        closestDist = proj;
+        closestId = id;
       }
     }
 
-    updatePlayerField(this.playerId, {
-      sitting: this.sitting,
-      pos: { x: this.pos.x, y: this.pos.y, z: this.pos.z }
-    });
+    return closestId;
   }
 
-  // EVENTOS DE CAINE Y MISIÓN DEL EPISODIO 6
+  onIncomingShots(shotsMap) {
+    if (!shotsMap) return;
+    for (const [shotId, shot] of Object.entries(shotsMap)) {
+      if (!shot || this.seenShotIds.has(shotId)) continue;
+      this.seenShotIds.add(shotId);
+
+      if (shot.shooterId !== this.playerId && shot.origin && shot.endPoint) {
+        const wCfg = WEAPON_CATALOG[shot.weapon] || WEAPON_CATALOG.pistol;
+        this.weaponSystem.spawnTracer(shot.origin, shot.endPoint, wCfg.color);
+      }
+
+      if (shot.targetId === this.playerId && !this.inLoserCorner) {
+        this._takeDamage(shot.damage || 1);
+      }
+    }
+  }
+
+  _takeDamage(amount) {
+    this.lives = Math.max(0, this.lives - amount);
+    this.ui.updateLives(this.lives);
+
+    if (this.lives <= 0) {
+      this._sendToLoserCorner();
+    } else {
+      this._pushStateNow();
+    }
+  }
+
+  _sendToLoserCorner() {
+    this.inLoserCorner = true;
+    this.isSitting = false;
+    this.setScoped(false);
+    this.pos = {
+      x: this.circusMap.loserCornerCenter.x,
+      y: 0,
+      z: this.circusMap.loserCornerCenter.z + 2.5
+    };
+    this.velY = 0;
+    this.ui.setLoserCornerMode(true, false);
+    this.ui.showCaineBanner("¡Sin vidas! Has sido enviado al Loser Corner.");
+    this._pushStateNow();
+  }
+
+  reviveFromLoserCorner() {
+    this.inLoserCorner = false;
+    this.isSitting = false;
+    this.lives = this.maxLives;
+    this.pos = { x: 0, y: 0, z: -3.5 };
+    this.yaw = 0;
+    this.velY = 0;
+    this.ui.updateLives(this.lives);
+    this.ui.setLoserCornerMode(false, false);
+    this._pushStateNow();
+  }
+
   callCaine() {
-    updateRoomState({
-      phase: "team_select",
-      caineActive: true,
-      caineMessage: "¡Hola mis pequeñas superestrellas! ¡Es hora de disparos por equipos!"
-    });
+    triggerCaineCall(this.playerName);
   }
 
   chooseTeam(teamKey) {
-    this.team = teamKey; // "A" o "B"
-    updatePlayerField(this.playerId, {
-      team: teamKey,
-      lives: 3,
-      inLoserCorner: false,
-      sitting: false
-    });
-    this.ui.updateHudStats({
-      character: this.character,
-      lives: this.lives,
-      team: this.team,
-      inLoserCorner: this.inLoserCorner,
-      weapon: this.equippedWeapon
-    });
+    this.team = teamKey;
+    this.ui.updateTeamBadge(teamKey);
+    selectPlayerTeam(this.playerId, teamKey);
   }
 
   startTeamCombat() {
-    updateRoomState({
-      phase: "combat",
-      caineActive: true,
-      caineMessage: "¡Que comience la aventura! ¡El último equipo en pie gana!"
-    });
+    startTeamMission();
+  }
+
+  onPlayersUpdated(playersMap) {
+    this.latestPlayers = playersMap || {};
+    this.avatarManager.syncPlayers(this.latestPlayers, this.playerId);
+    this.ui.renderTeamsRoster(this.latestPlayers);
   }
 
   onRoomStateChanged(state) {
-    const prevPhase = this.roomPhase;
-    this.roomPhase = state.phase || "lobby";
+    if (!state) return;
 
-    this.avatarManager.setCaineVisible(Boolean(state.caineActive));
-    if (state.caineMessage) {
-      this.ui.showBanner(state.caineMessage, 4000);
-    }
-
-    this.ui.setTeamModalVisible(this.roomPhase === "team_select");
-
-    // Cuando inicia el combate, reiniciar vidas y salir del Loser Corner si estaba ahí
-    if (prevPhase !== "combat" && this.roomPhase === "combat") {
-      this.lives = 3;
-      this.inLoserCorner = false;
-      this.sitting = false;
-      const spawn = this.circusMap.getCircusCenterSpawn(Math.floor(Math.random() * 6));
-      this.pos.set(spawn.x, spawn.y, spawn.z);
-
-      updatePlayerField(this.playerId, {
-        lives: 3,
-        inLoserCorner: false,
-        sitting: false,
-        pos: { x: this.pos.x, y: this.pos.y, z: this.pos.z }
-      });
-
-      this.ui.updateHudStats({
-        character: this.character,
-        lives: 3,
-        team: this.team,
-        inLoserCorner: false,
-        weapon: this.equippedWeapon
-      });
-    }
-
-    // Cuando termina la misión y vuelven a lobby, Caine saca a todos del Loser Corner
-    if (prevPhase === "combat" && this.roomPhase === "lobby" && this.inLoserCorner) {
-      this.inLoserCorner = false;
-      this.sitting = false;
-      this.lives = 3;
-      const spawn = this.circusMap.getCircusCenterSpawn(0);
-      this.pos.set(spawn.x, spawn.y, spawn.z);
-
-      updatePlayerField(this.playerId, {
-        lives: 3,
-        inLoserCorner: false,
-        sitting: false,
-        team: null,
-        pos: { x: this.pos.x, y: this.pos.y, z: this.pos.z }
-      });
-
-      this.ui.updateHudStats({
-        character: this.character,
-        lives: 3,
-        team: null,
-        inLoserCorner: false,
-        weapon: this.equippedWeapon
-      });
-    }
-  }
-
-  onPlayersUpdated(playersObj) {
-    this.playersCache = playersObj || {};
-    this.avatarManager.syncRemotePlayers(this.playersCache, this.playerId);
-    this.ui.updateTeamsRoster(this.playersCache);
-
-    // Verificar victoria automática en combate si un equipo completo cayó al Loser Corner
-    if (this.roomPhase === "combat") {
-      const onlinePlayers = Object.values(this.playersCache).filter((p) => p && p.online !== false && p.team);
-      const aliveA = onlinePlayers.filter((p) => p.team === "A" && !p.inLoserCorner);
-      const aliveB = onlinePlayers.filter((p) => p.team === "B" && !p.inLoserCorner);
-
-      const hasTeamA = onlinePlayers.some((p) => p.team === "A");
-      const hasTeamB = onlinePlayers.some((p) => p.team === "B");
-
-      if (hasTeamA && hasTeamB && (aliveA.length === 0 || aliveB.length === 0)) {
-        const winner = aliveA.length > 0 ? "Equipo Rojo" : "Equipo Azul";
-        updateRoomState({
-          phase: "lobby",
-          caineActive: true,
-          caineMessage: `¡Felicidades ${winner}! ¡Todos de vuelta a la carpa principal!`
-        });
+    if (state.caineCall && state.caineCall.triggeredAt) {
+      const ageMs = Date.now() - state.caineCall.triggeredAt;
+      if (ageMs < 7000) {
+        this.caineTimer = Math.max(this.caineTimer, (7000 - ageMs) / 1000);
+        this.avatarManager.setCaineVisible(true, { x: 0, y: 0.4, z: -6 });
+        this.ui.showCaineBanner(
+          state.caineCall.message || "¡Caine ha llegado a la carpa!"
+        );
       }
+    }
+
+    if (state.missionPhase === "choosing_teams") {
+      this.missionActive = false;
+      this.ui.setTeamModalVisible(true);
+      this.ui.renderTeamsRoster(this.latestPlayers);
+    } else if (state.missionPhase === "combat") {
+      this.ui.setTeamModalVisible(false);
+      if (!this.missionActive) {
+        this.missionActive = true;
+        if (this.inLoserCorner) {
+          this.reviveFromLoserCorner();
+        } else {
+          this.lives = this.maxLives;
+          this.ui.updateLives(this.lives);
+        }
+        this.ui.showCaineBanner("¡Comienza el combate por equipos! ¡A jugar!");
+      }
+    } else {
+      this.ui.setTeamModalVisible(false);
     }
   }
 
   update(dt, elapsedTime) {
-    // 1. Rotación de cámara por deslizamiento táctil
+    if (this.fireCooldownTimer > 0) {
+      this.fireCooldownTimer = Math.max(0, this.fireCooldownTimer - dt);
+    }
+
+    if (this.caineTimer > 0) {
+      this.caineTimer -= dt;
+      if (this.caineTimer <= 0) {
+        this.avatarManager.setCaineVisible(false);
+      }
+    }
+
     const look = this.controls.consumeLookDelta();
-    const sensMult = this.isScoped ? 0.35 : 1.0;
-    this.yaw += look.yaw * sensMult;
-    this.pitch = THREE.MathUtils.clamp(
-      this.pitch + look.pitch * sensMult,
-      -Math.PI / 2 + 0.08,
-      Math.PI / 2 - 0.08
+    const scopeSensFactor = this.isScoped ? 0.35 : 1;
+    this.yaw += look.x * scopeSensFactor;
+    this.pitch = Math.max(
+      -Math.PI / 2.2,
+      Math.min(Math.PI / 2.2, this.pitch + look.y * scopeSensFactor)
     );
 
-    this.sceneManager.camera.rotation.y = this.yaw;
-    this.sceneManager.camera.rotation.x = this.pitch;
-
-    // 2. Movimiento con joystick (si no está sentado)
     const moveX = this.controls.moveVector.x;
-    const moveZ = this.controls.moveVector.z;
-    const isMoving = !this.sitting && (Math.abs(moveX) > 0.05 || Math.abs(moveZ) > 0.05);
+    const moveY = this.controls.moveVector.y;
+    const inputMag = Math.min(1, Math.hypot(moveX, moveY));
+    const isMoving = inputMag > 0.05 && !this.isSitting;
 
     if (isMoving) {
-      const speed = 6.4;
       const forwardX = -Math.sin(this.yaw);
       const forwardZ = -Math.cos(this.yaw);
       const rightX = Math.cos(this.yaw);
       const rightZ = -Math.sin(this.yaw);
 
-      const dx = (forwardX * moveZ + rightX * moveX) * speed * dt;
-      const dz = (forwardZ * moveZ + rightZ * moveX) * speed * dt;
+      let wishX = forwardX * moveY + rightX * moveX;
+      let wishZ = forwardZ * moveY + rightZ * moveX;
+      const len = Math.hypot(wishX, wishZ);
+      if (len > 0.0001) {
+        wishX /= len;
+        wishZ /= len;
+      }
 
-      const resolved = this.circusMap.resolveMovement(this.pos, {
-        x: this.pos.x + dx,
+      const speed = this.isScoped ? 3.4 : 6.8;
+      const candidate = {
+        x: this.pos.x + wishX * speed * inputMag * dt,
         y: this.pos.y,
-        z: this.pos.z + dz
-      });
+        z: this.pos.z + wishZ * speed * inputMag * dt
+      };
 
+      const resolved = this.circusMap.resolveMovement(
+        this.pos,
+        candidate,
+        0.55,
+        this.inLoserCorner
+      );
       this.pos.x = resolved.x;
       this.pos.z = resolved.z;
     }
 
-    // 3. Gravedad y salto
-    if (!this.sitting) {
-      this.velocityY -= 16 * dt;
-      this.pos.y += this.velocityY * dt;
-      if (this.pos.y <= 1.7) {
-        this.pos.y = 1.7;
-        this.velocityY = 0;
-        this.isGrounded = true;
-      }
+    const groundY = this.circusMap.getFloorHeight(
+      this.pos.x,
+      this.pos.z,
+      this.inLoserCorner
+    );
+
+    if (!this.isSitting && groundY > this.pos.y && groundY - this.pos.y <= 0.55) {
+      this.pos.y = groundY;
+      this.velY = 0;
+      this.isGrounded = true;
     }
 
-    this.sceneManager.camera.position.copy(this.pos);
+    if (!this.isSitting && this.controls.consumeJump() && this.isGrounded) {
+      this.velY = 7.6;
+      this.isGrounded = false;
+    }
 
-    // 4. Disparo continuo si mantiene presionado (ideal para ráfaga SMG)
-    if (this.controls.isShooting && this.equippedWeapon === "smg") {
+    this.velY -= 19.5 * dt;
+    this.pos.y += this.velY * dt;
+
+    if (this.pos.y <= groundY) {
+      this.pos.y = groundY;
+      this.velY = 0;
+      this.isGrounded = true;
+    } else {
+      this.isGrounded = false;
+    }
+
+    const nearby = this.inLoserCorner
+      ? null
+      : this.weaponSystem.findNearestPickup(this.pos, 2.5);
+    this.ui.setPickupPrompt(nearby ? WEAPON_CATALOG[nearby.key]?.name : null);
+
+    if (this.controls.shootHeld && this.equippedWeapon) {
       this.tryShoot();
     }
 
-    // 5. Aviso de arma cercana en el suelo
-    if (!this.inLoserCorner && !this.equippedWeapon) {
-      const near = this.weaponSystem.findNearestPickup(this.pos, 2.8);
-      this.ui.setPickupPrompt(near ? WEAPON_CATALOG[near.type]?.name : null);
-    } else {
-      this.ui.setPickupPrompt(null);
-    }
-
-    // 6. Actualizar primera persona y entorno
-    this.firstPersonView.update(dt, {
-      pos: this.pos,
-      yaw: this.yaw,
+    this.firstPersonView.updateCamera(
+      this.pos,
+      this.yaw,
+      this.pitch,
+      this.isSitting,
       isMoving,
-      sitting: this.sitting
-    });
+      dt
+    );
 
     this.circusMap.update(dt);
     this.weaponSystem.update(dt, elapsedTime);
     this.avatarManager.update(dt, elapsedTime);
 
-    // 7. Sincronizar transform con Firebase (~12 veces por segundo)
-    if (elapsedTime - this.lastNetSync > 0.08) {
-      this.lastNetSync = elapsedTime;
-      syncPlayerTransform(
-        this.playerId,
-        {
-          x: Number(this.pos.x.toFixed(2)),
-          y: Number(this.pos.y.toFixed(2)),
-          z: Number(this.pos.z.toFixed(2))
-        },
-        {
-          yaw: Number(this.yaw.toFixed(3)),
-          pitch: Number(this.pitch.toFixed(3))
-        },
-        this.sitting
-      );
+    this.networkSyncAccumulator += dt;
+    if (this.networkSyncAccumulator >= 0.08) {
+      this.networkSyncAccumulator = 0;
+      this._pushStateNow();
     }
+  }
+
+  _pushStateNow() {
+    updatePlayerState(this.playerId, {
+      name: this.playerName,
+      character: this.character,
+      pos: {
+        x: Number(this.pos.x.toFixed(2)),
+        y: Number(this.pos.y.toFixed(2)),
+        z: Number(this.pos.z.toFixed(2))
+      },
+      yaw: Number(this.yaw.toFixed(3)),
+      lives: this.lives,
+      team: this.team,
+      weapon: this.equippedWeapon,
+      inLoserCorner: this.inLoserCorner,
+      isSitting: this.isSitting,
+      online: true
+    });
   }
 }

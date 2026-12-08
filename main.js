@@ -49,7 +49,6 @@ async function requestLandscapeFullscreen() {
 
 ui.on("onEnterCircus", async ({ name, character }) => {
   try {
-    // Verificar límite de 6 jugadores en línea
     const onlineCount = Object.values(latestPlayers).filter(
       (p) => p && p.online !== false && p.id !== playerId
     ).length;
@@ -59,7 +58,6 @@ ui.on("onEnterCircus", async ({ name, character }) => {
       return;
     }
 
-    // Verificar que nadie más haya tomado el personaje justo antes de entrar
     const alreadyTaken = Object.values(latestPlayers).some(
       (p) => p && p.online !== false && p.id !== playerId && p.character === character
     );
@@ -91,7 +89,7 @@ ui.on("onEnterCircus", async ({ name, character }) => {
     ui.showOrientationOverlay();
   } catch (err) {
     console.error(err);
-    ui.setError("No se pudo conectar con Firebase. Revisa tu configuración.");
+    ui.setError("No se pudo iniciar la sala local.");
   }
 });
 
@@ -115,7 +113,6 @@ ui.on("onToggleSit", () => {
   gameLogic?.toggleSit();
 });
 
-// Escuchar jugadores en tiempo real
 listenToPlayers((playersObj) => {
   latestPlayers = playersObj;
   ui.updateTakenCharacters(latestPlayers, playerId);
@@ -125,21 +122,31 @@ listenToPlayers((playersObj) => {
   }
 });
 
-// Escuchar estado de la sala y Caine
 listenToRoomState((state) => {
   if (enteredCircus && gameLogic) {
     gameLogic.onRoomStateChanged(state);
   }
 });
 
-// Escuchar disparos sincronizados
 listenToShots((shotsObj) => {
   if (enteredCircus && gameLogic) {
     gameLogic.onIncomingShots(shotsObj);
   }
 });
 
-// Bucle principal de Three.js
+sceneManager.render2DFallback = () => {
+  sceneManager.fallback2D?.render({
+    pos: gameLogic ? gameLogic.pos : { x: 0, z: 12 },
+    yaw: gameLogic ? gameLogic.yaw : 0,
+    character: gameLogic ? gameLogic.character : "pomni",
+    inLoserCorner: gameLogic ? gameLogic.inLoserCorner : false,
+    remotePlayers: latestPlayers,
+    localPlayerId: playerId,
+    weapon: gameLogic ? gameLogic.equippedWeapon : null,
+    caineActive: Boolean(gameLogic?.avatarManager?.caineGroup?.visible)
+  });
+};
+
 sceneManager.onUpdate((dt) => {
   const elapsed = sceneManager.clock.elapsedTime;
   if (enteredCircus && gameLogic) {

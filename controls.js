@@ -11,190 +11,202 @@ export class TouchControls {
     this.scopeBtn = document.getElementById("scope-btn");
     this.shootBtn = document.getElementById("shoot-btn");
 
-    this.moveVector = { x: 0, z: 0 }; // x: derecha/izquierda, z: adelante/atrás
-    this.lookDelta = { yaw: 0, pitch: 0 };
-    this.isShooting = false;
+    this.moveVector = { x: 0, y: 0 }; // x: izquierda/derecha, y: adelante/atrás
+    this.lookDelta = { x: 0, y: 0 };
 
     this.joystickTouchId = null;
     this.lookTouchId = null;
     this.lastLookPos = { x: 0, y: 0 };
-    this.maxStickRadius = 38;
 
-    this.callbacks = {
-      onJump: () => {},
-      onInteract: () => {},
-      onDrop: () => {},
-      onToggleScope: () => {},
-      onShootStart: () => {},
-      onShootEnd: () => {}
-    };
+    this.jumpPressed = false;
+    this.shootHeld = false;
+    this.onInteract = null;
+    this.onDrop = null;
+    this.onToggleScope = null;
+    this.onShoot = null;
 
     this._bindJoystick();
-    this._bindLook();
+    this._bindLookZone();
     this._bindActionButtons();
-  }
-
-  on(eventName, fn) {
-    if (this.callbacks[eventName]) {
-      this.callbacks[eventName] = fn;
-    }
-  }
-
-  consumeLookDelta() {
-    const dx = this.lookDelta.yaw;
-    const dy = this.lookDelta.pitch;
-    this.lookDelta.yaw = 0;
-    this.lookDelta.pitch = 0;
-    return { yaw: dx, pitch: dy };
+    this._bindKeyboardFallback();
   }
 
   _bindJoystick() {
-    this.joystickZone.addEventListener(
-      "touchstart",
-      (e) => {
-        e.preventDefault();
-        for (const touch of e.changedTouches) {
-          if (this.joystickTouchId === null) {
-            this.joystickTouchId = touch.identifier;
-            this._updateJoystick(touch.clientX, touch.clientY);
-          }
-        }
-      },
-      { passive: false }
-    );
+    if (!this.joystickZone || !this.joystickStick) return;
+    const maxRadius = 42;
 
-    this.joystickZone.addEventListener(
-      "touchmove",
-      (e) => {
-        e.preventDefault();
-        for (const touch of e.changedTouches) {
-          if (touch.identifier === this.joystickTouchId) {
-            this._updateJoystick(touch.clientX, touch.clientY);
-          }
+    const resetStick = () => {
+      this.joystickTouchId = null;
+      this.moveVector.x = 0;
+      this.moveVector.y = 0;
+      this.joystickStick.style.transform = "translate(-50%, -50%)";
+    };
+
+    const updateStick = (clientX, clientY) => {
+      const rect = this.joystickZone.getBoundingClientRect();
+      const cx = rect.left + rect.width / 2;
+      const cy = rect.top + rect.height / 2;
+
+      let dx = clientX - cx;
+      let dy = clientY - cy;
+      const dist = Math.hypot(dx, dy);
+
+      if (dist > maxRadius) {
+        dx = (dx / dist) * maxRadius;
+        dy = (dy / dist) * maxRadius;
+      }
+
+      this.joystickStick.style.transform = `translate(calc(-50% + ${dx}px), calc(-50% + ${dy}px))`;
+      this.moveVector.x = dx / maxRadius;
+      this.moveVector.y = -dy / maxRadius; // arriba es adelante (+1)
+    };
+
+    this.joystickZone.addEventListener("touchstart", (e) => {
+      if (this.joystickTouchId !== null) return;
+      const touch = e.changedTouches[0];
+      if (!touch) return;
+      this.joystickTouchId = touch.identifier;
+      updateStick(touch.clientX, touch.clientY);
+    }, { passive: true });
+
+    this.joystickZone.addEventListener("touchmove", (e) => {
+      for (const touch of e.changedTouches) {
+        if (touch.identifier === this.joystickTouchId) {
+          updateStick(touch.clientX, touch.clientY);
+          break;
         }
-      },
-      { passive: false }
-    );
+      }
+    }, { passive: true });
 
     const endJoystick = (e) => {
       for (const touch of e.changedTouches) {
         if (touch.identifier === this.joystickTouchId) {
-          this.joystickTouchId = null;
-          this.moveVector.x = 0;
-          this.moveVector.z = 0;
-          this.joystickStick.style.transform = "translate(-50%, -50%)";
+          resetStick();
+          break;
         }
       }
     };
 
-    this.joystickZone.addEventListener("touchend", endJoystick);
-    this.joystickZone.addEventListener("touchcancel", endJoystick);
+    this.joystickZone.addEventListener("touchend", endJoystick, { passive: true });
+    this.joystickZone.addEventListener("touchcancel", endJoystick, { passive: true });
   }
 
-  _updateJoystick(clientX, clientY) {
-    const rect = this.joystickBase.getBoundingClientRect();
-    const centerX = rect.left + rect.width / 2;
-    const centerY = rect.top + rect.height / 2;
+  _bindLookZone() {
+    if (!this.lookZone) return;
+    const sensitivity = 0.0055;
 
-    let dx = clientX - centerX;
-    let dy = clientY - centerY;
-    const dist = Math.hypot(dx, dy);
+    this.lookZone.addEventListener("touchstart", (e) => {
+      if (this.lookTouchId !== null) return;
+      const touch = e.changedTouches[0];
+      if (!touch) return;
+      this.lookTouchId = touch.identifier;
+      this.lastLookPos = { x: touch.clientX, y: touch.clientY };
+    }, { passive: true });
 
-    if (dist > this.maxStickRadius) {
-      dx = (dx / dist) * this.maxStickRadius;
-      dy = (dy / dist) * this.maxStickRadius;
-    }
+    this.lookZone.addEventListener("touchmove", (e) => {
+      for (const touch of e.changedTouches) {
+        if (touch.identifier === this.lookTouchId) {
+          const dx = touch.clientX - this.lastLookPos.x;
+          const dy = touch.clientY - this.lastLookPos.y;
+          this.lastLookPos = { x: touch.clientX, y: touch.clientY };
 
-    this.joystickStick.style.transform = `translate(calc(-50% + ${dx}px), calc(-50% + ${dy}px))`;
-
-    // Normalizar (-1 a 1). En adelante, dy negativo -> moveVector.z positivo hacia adelante
-    this.moveVector.x = dx / this.maxStickRadius;
-    this.moveVector.z = -dy / this.maxStickRadius;
-  }
-
-  _bindLook() {
-    const sensitivity = 0.0052;
-
-    this.lookZone.addEventListener(
-      "touchstart",
-      (e) => {
-        e.preventDefault();
-        for (const touch of e.changedTouches) {
-          if (this.lookTouchId === null) {
-            this.lookTouchId = touch.identifier;
-            this.lastLookPos.x = touch.clientX;
-            this.lastLookPos.y = touch.clientY;
-          }
+          this.lookDelta.x -= dx * sensitivity;
+          this.lookDelta.y -= dy * sensitivity;
+          break;
         }
-      },
-      { passive: false }
-    );
-
-    this.lookZone.addEventListener(
-      "touchmove",
-      (e) => {
-        e.preventDefault();
-        for (const touch of e.changedTouches) {
-          if (touch.identifier === this.lookTouchId) {
-            const dx = touch.clientX - this.lastLookPos.x;
-            const dy = touch.clientY - this.lastLookPos.y;
-            this.lastLookPos.x = touch.clientX;
-            this.lastLookPos.y = touch.clientY;
-
-            this.lookDelta.yaw -= dx * sensitivity;
-            this.lookDelta.pitch -= dy * sensitivity;
-          }
-        }
-      },
-      { passive: false }
-    );
+      }
+    }, { passive: true });
 
     const endLook = (e) => {
       for (const touch of e.changedTouches) {
         if (touch.identifier === this.lookTouchId) {
           this.lookTouchId = null;
+          break;
         }
       }
     };
 
-    this.lookZone.addEventListener("touchend", endLook);
-    this.lookZone.addEventListener("touchcancel", endLook);
+    this.lookZone.addEventListener("touchend", endLook, { passive: true });
+    this.lookZone.addEventListener("touchcancel", endLook, { passive: true });
   }
 
   _bindActionButtons() {
-    this.jumpBtn.addEventListener("touchstart", (e) => {
+    this.jumpBtn?.addEventListener("touchstart", (e) => {
       e.preventDefault();
-      this.callbacks.onJump();
+      this.jumpPressed = true;
+    });
+    this.jumpBtn?.addEventListener("mousedown", () => {
+      this.jumpPressed = true;
     });
 
-    this.interactBtn.addEventListener("touchstart", (e) => {
-      e.preventDefault();
-      this.callbacks.onInteract();
+    this.interactBtn?.addEventListener("click", () => {
+      this.onInteract?.();
     });
 
-    this.dropBtn.addEventListener("touchstart", (e) => {
-      e.preventDefault();
-      this.callbacks.onDrop();
+    this.dropBtn?.addEventListener("click", () => {
+      this.onDrop?.();
     });
 
-    this.scopeBtn.addEventListener("touchstart", (e) => {
-      e.preventDefault();
-      this.callbacks.onToggleScope();
+    this.scopeBtn?.addEventListener("click", () => {
+      this.onToggleScope?.();
     });
 
-    this.shootBtn.addEventListener("touchstart", (e) => {
+    this.shootBtn?.addEventListener("touchstart", (e) => {
       e.preventDefault();
-      this.isShooting = true;
-      this.callbacks.onShootStart();
+      this.shootHeld = true;
+      this.onShoot?.();
     });
+    this.shootBtn?.addEventListener("touchend", () => {
+      this.shootHeld = false;
+    });
+    this.shootBtn?.addEventListener("mousedown", () => {
+      this.shootHeld = true;
+      this.onShoot?.();
+    });
+    window.addEventListener("mouseup", () => {
+      this.shootHeld = false;
+    });
+  }
 
-    const stopShooting = (e) => {
-      e.preventDefault();
-      this.isShooting = false;
-      this.callbacks.onShootEnd();
+  _bindKeyboardFallback() {
+    const keys = new Set();
+    const syncKeys = () => {
+      let x = 0;
+      let y = 0;
+      if (keys.has("KeyA") || keys.has("ArrowLeft")) x -= 1;
+      if (keys.has("KeyD") || keys.has("ArrowRight")) x += 1;
+      if (keys.has("KeyW") || keys.has("ArrowUp")) y += 1;
+      if (keys.has("KeyS") || keys.has("ArrowDown")) y -= 1;
+      this.moveVector.x = x;
+      this.moveVector.y = y;
     };
 
-    this.shootBtn.addEventListener("touchend", stopShooting);
-    this.shootBtn.addEventListener("touchcancel", stopShooting);
+    window.addEventListener("keydown", (e) => {
+      if (document.activeElement?.tagName === "INPUT") return;
+      keys.add(e.code);
+      if (e.code === "Space") this.jumpPressed = true;
+      if (e.code === "KeyE") this.onInteract?.();
+      if (e.code === "KeyG") this.onDrop?.();
+      if (e.code === "KeyF") this.onShoot?.();
+      syncKeys();
+    });
+
+    window.addEventListener("keyup", (e) => {
+      keys.delete(e.code);
+      syncKeys();
+    });
+  }
+
+  consumeJump() {
+    const val = this.jumpPressed;
+    this.jumpPressed = false;
+    return val;
+  }
+
+  consumeLookDelta() {
+    const out = { x: this.lookDelta.x, y: this.lookDelta.y };
+    this.lookDelta.x = 0;
+    this.lookDelta.y = 0;
+    return out;
   }
 }
